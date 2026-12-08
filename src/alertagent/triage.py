@@ -52,7 +52,7 @@ from pydantic_ai.exceptions import (
     RunCancelled,
     UserError,
 )
-from asyncio import CancelledError, sleep
+from asyncio import CancelledError, current_task, sleep
 import discord
 import humanize
 import io
@@ -61,6 +61,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+SELF_RESOLVED_NOTE = (
+    "\u26a0\ufe0f Alert self-resolved while analysis was in progress \u2014 stopping."
+)
 
 
 def _chunk(text: str, limit: int) -> list[str]:
@@ -262,62 +266,75 @@ async def triage_alert(
     We send the initial alert to the channel, create the thread, dispatch the analysis to the LLM,
     wait on its response while sending a typing status to Discord, and then send the LLM's response.
     """
-    msg = await channel.send(embed=build_alert_embed(alert))
-    thread = await msg.create_thread(name="Bot analysis", reason="Automated triage")
-    async with thread.typing():
-        agent = build_triage_agent(model, timeout, scratch_dir)
-        usage_limits = UsageLimits(request_limit=200)
-        prompt = build_prompt(alert)
+    thread = None
+    try:
+        msg = await channel.send(embed=build_alert_embed(alert))
+        thread = await msg.create_thread(name="Bot analysis", reason="Automated triage")
+        async with thread.typing():
+            agent = build_triage_agent(model, timeout, scratch_dir)
+            usage_limits = UsageLimits(request_limit=200)
+            prompt = build_prompt(alert)
 
-        try:
-            result = await agent.run(prompt, usage_limits=usage_limits)
-        except CancelledError:
-            raise
-        except (
-            ModelHTTPError,
-            ModelAPIError,
-            UnexpectedModelBehavior,
-            IncompleteToolCall,
-            ContentFilterError,
-            UsageLimitExceeded,
-            RunCancelled,
-            UserError,
-            OSError,
-        ) as exc:
-            message, retry = _recovery_for(exc)
-            if retry:
-                await sleep(_backoff(exc))  # NB: this is asyncio's sleep
-                try:
-                    result = await agent.run(prompt, usage_limits=usage_limits)
-                except Exception as second:
-                    message, _ = _recovery_for(second)
-                    await thread.send(f"Analysis failed: {message}")
-                    raise
-            else:
-                await thread.send(message)
-                raise
-        except Exception:
-            await thread.send("Analysis failed with an unexpected error.")
-            raise
-
-        if len(result.output) < DISCORD_MAX_MESSAGE_LENGTH:
-            await thread.send(result.output)
-        else:
-            file = discord.File(
-                io.BytesIO(result.output.encode("utf-8")), filename="analysis.md"
-            )
             try:
-                await thread.send(file=file)
-            except (discord.DiscordException, OSError) as e:
-                logger.warning(
-                    "analysis file upload failed (%s: %s); sending analysis as text",
-                    type(e).__name__,
-                    e,
-                    exc_info=e,
+                result = await agent.run(prompt, usage_limits=usage_limits)
+            except (
+                ModelHTTPError,
+                ModelAPIError,
+                UnexpectedModelBehavior,
+                IncompleteToolCall,
+                ContentFilterError,
+                UsageLimitExceeded,
+                RunCancelled,
+                UserError,
+                OSError,
+            ) as exc:
+                message, retry = _recovery_for(exc)
+                if retry:
+                    await sleep(_backoff(exc))  # NB: this is asyncio's sleep
+                    try:
+                        result = await agent.run(prompt, usage_limits=usage_limits)
+                    except Exception as second:
+                        message, _ = _recovery_for(second)
+                        await thread.send(f"Analysis failed: {message}")
+                        raise
+                else:
+                    await thread.send(message)
+                    raise
+            except Exception:
+                await thread.send("Analysis failed with an unexpected error.")
+                raise
+
+            if len(result.output) < DISCORD_MAX_MESSAGE_LENGTH:
+                await thread.send(result.output)
+            else:
+                file = discord.File(
+                    io.BytesIO(result.output.encode("utf-8")), filename="analysis.md"
                 )
-                await thread.send(
-                    "Couldn't upload the analysis as a file; the full "
-                    "analysis follows as text below."
-                )
-                for chunk in _chunk(result.output, DISCORD_MAX_MESSAGE_LENGTH):
-                    await thread.send(chunk)
+                try:
+                    await thread.send(file=file)
+                except (discord.DiscordException, OSError) as e:
+                    logger.warning(
+                        "analysis file upload failed (%s: %s); sending analysis as text",
+                        type(e).__name__,
+                        e,
+                        exc_info=e,
+                    )
+                    await thread.send(
+                        "Couldn't upload the analysis as a file; the full "
+                        "analysis follows as text below."
+                    )
+                    for chunk in _chunk(result.output, DISCORD_MAX_MESSAGE_LENGTH):
+                        await thread.send(chunk)
+    except CancelledError:
+        # app.py marks the task when it cancels a triage because the alert
+        # resolved; any other cancellation (e.g. process shutdown) stays silent.
+        # Best-effort post: a closed Discord client must not turn the
+        # cancellation into a new error.
+        if thread is not None and getattr(
+            current_task(), "alertagent_self_resolved", False
+        ):
+            try:
+                await thread.send(SELF_RESOLVED_NOTE)
+            except Exception:
+                logger.debug("could not post self-resolved note", exc_info=True)
+        raise

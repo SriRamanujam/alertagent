@@ -269,6 +269,103 @@ def test_triage_gives_up_after_one_retry(tmp_path, no_sleep) -> None:
     assert channel.thread.sent[0].startswith("Analysis failed:")
 
 
+def test_triage_cancel_mid_analysis_posts_self_resolved_note(tmp_path, monkeypatch) -> None:
+    # when the alert resolves mid-analysis, the task is cancelled: the note
+    # must land in the thread and the cancellation must still propagate
+    started = asyncio.Event()
+
+    class ParkingAgent:
+        async def run(self, prompt, usage_limits=None):
+            started.set()
+            await asyncio.Event().wait()  # park; only cancellation frees it
+            return ANALYSIS
+
+    monkeypatch.setattr(
+        triage_module,
+        "build_triage_agent",
+        lambda model, timeout, scratch_dir: ParkingAgent(),
+    )
+
+    channel = FakeThreadChannel()
+
+    async def scenario():
+        task = asyncio.create_task(
+            triage_module.triage_alert(
+                channel, ALERT, FunctionModel(fake_model), 300, tmp_path
+            )
+        )
+        await started.wait()  # agent.run is parked inside the thread
+        task.alertagent_self_resolved = True  # what app.py sets on a resolved webhook
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert channel.thread.sent == [triage_module.SELF_RESOLVED_NOTE]
+
+
+def test_triage_unmarked_cancel_posts_no_note(tmp_path, monkeypatch) -> None:
+    # a cancellation without app.py's self-resolved mark (e.g. process
+    # shutdown) must not claim the alert self-resolved
+    started = asyncio.Event()
+
+    class ParkingAgent:
+        async def run(self, prompt, usage_limits=None):
+            started.set()
+            await asyncio.Event().wait()
+            return ANALYSIS
+
+    monkeypatch.setattr(
+        triage_module,
+        "build_triage_agent",
+        lambda model, timeout, scratch_dir: ParkingAgent(),
+    )
+
+    channel = FakeThreadChannel()
+
+    async def scenario():
+        task = asyncio.create_task(
+            triage_module.triage_alert(
+                channel, ALERT, FunctionModel(fake_model), 300, tmp_path
+            )
+        )
+        await started.wait()
+        task.cancel()  # no mark: shutdown-style cancel
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert channel.thread.sent == []
+
+
+def test_triage_cancel_before_thread_exists_posts_no_note(tmp_path, monkeypatch) -> None:
+    # cancellation while the initial alert is still posting means no thread
+    # exists to note in; the channel's resolved embed covers operators
+    started = asyncio.Event()
+
+    class ParkedChannel(FakeThreadChannel):
+        async def send(self, content=None, *, embed=None, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+            return await super().send(content, embed=embed, **kwargs)
+
+    channel = ParkedChannel()
+
+    async def scenario():
+        task = asyncio.create_task(
+            triage_module.triage_alert(
+                channel, ALERT, FunctionModel(fake_model), 300, tmp_path
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert channel.thread.sent == []
+
+
 def test_triage_does_not_retry_misconfiguration(tmp_path, no_sleep) -> None:
     attempts = {"n": 0}
 

@@ -59,8 +59,8 @@ def wired(monkeypatch) -> dict:
     # touches it, and each test below runs its own loop
     monkeypatch.setattr(app_module, "_triage_semaphore", asyncio.Semaphore(3))
     # fresh per test, same as the semaphore: a done callback from a previous
-    # test's loop must not leave tasks registered against this test's set
-    monkeypatch.setattr(app_module, "_pending_triages", set())
+    # test's loop must not leave tasks registered against this test's map
+    monkeypatch.setattr(app_module, "_pending_triages", {})
     monkeypatch.setattr(Discord, "get_client", classmethod(lambda cls: FakeBot()))
     # fake settings passed straight through the endpoint, so tests never read
     # real credentials and no module-level get_settings patching is needed
@@ -132,6 +132,61 @@ def test_resolved_group_sends_every_alert(wired) -> None:
     assert len(wired["triaged"]) == 0
 
 
+def test_resolved_while_in_flight_cancels_triage(wired, monkeypatch) -> None:
+    # a self-resolved alert must not keep burning tokens on an analysis nobody
+    # needs: the resolved webhook cancels the in-flight triage task
+    cancelled = asyncio.Event()
+    marked = asyncio.Event()
+
+    async def parked_triage(channel, alert, model, timeout, scratch_dir):
+        try:
+            await asyncio.Event().wait()  # park forever; only cancellation frees it
+        except asyncio.CancelledError:
+            # app.py must mark the task so triage_alert can post the note
+            if getattr(asyncio.current_task(), "alertagent_self_resolved", False):
+                marked.set()
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(app_module, "triage_alert", parked_triage)
+
+    async def scenario():
+        settings = wired["settings"]
+        await app_module.alertmanager_ingest(
+            AlertmanagerMessage.model_validate(FIRING_MESSAGE), settings
+        )
+        await asyncio.sleep(0)  # let the triage task start and park
+        assert len(app_module._pending_triages) == 1
+        completion = clone_message(
+            FIRING_MESSAGE, status="resolved", endsAt="2026-10-15T09:45:18.955Z"
+        )
+        await app_module.alertmanager_ingest(
+            AlertmanagerMessage.model_validate(completion), settings
+        )
+        await asyncio.sleep(0)  # let the cancellation land
+        await asyncio.sleep(
+            0
+        )  # let its done callback (scheduled via call_soon) drain the map
+        assert cancelled.is_set()
+        assert marked.is_set()
+        assert len(app_module._pending_triages) == 0
+        assert len(wired["triaged"]) == 0  # analysis never completed
+        assert len(wired["channel"].sent_embeds) == 1  # resolved embed still posted
+
+    asyncio.run(scenario())
+
+
+def test_resolved_without_in_flight_triage_is_a_noop(wired) -> None:
+    # resolving an alert that was never triaged (or already finished) must not
+    # blow up looking for a task to cancel
+    completion = clone_message(
+        FIRING_MESSAGE, status="resolved", endsAt="2026-10-15T09:45:18.955Z"
+    )
+    ingest(wired, completion)
+    assert len(wired["channel"].sent_embeds) == 1
+    assert len(app_module._pending_triages) == 0
+
+
 def test_watchdog_is_ignored_and_never_triaged(wired) -> None:
     ingest(wired, WATCHDOG_MESSAGE)
     ingest(wired, WATCHDOG_MESSAGE)
@@ -183,7 +238,7 @@ def test_in_flight_triage_task_survives_gc(wired, monkeypatch) -> None:
     # the event loop keeps only weak references to tasks: under GC pressure
     # (LLM traffic during an outage burst) an unreferenced triage task can be
     # collected mid-execution, leaving the alert without analysis or retry.
-    # The module-level set must hold the task until its done callback fires.
+    # The module-level map must hold the task until its done callback fires.
     release = asyncio.Event()
 
     async def parked_triage(channel, alert, model, timeout, scratch_dir):
@@ -205,11 +260,66 @@ def test_in_flight_triage_task_survives_gc(wired, monkeypatch) -> None:
         await asyncio.sleep(0)  # let the parked task finish
         await asyncio.sleep(
             0
-        )  # let its done callback (scheduled via call_soon) drain the set
+        )  # let its done callback (scheduled via call_soon) drain the map
         assert len(app_module._pending_triages) == 0
 
     asyncio.run(scenario())
     assert len(wired["triaged"]) == 1
+
+
+def test_refire_before_old_cancel_callback_keeps_new_entry(wired, monkeypatch) -> None:
+    # resolve cancels the in-flight triage, but its done callback may only run
+    # after a refire stored a new task under the same key; the callback must
+    # drop only its own entry, or the refire's task loses its entry and a
+    # later resolve can no longer cancel it
+    cancelled = asyncio.Event()
+
+    async def parked_triage(channel, alert, model, timeout, scratch_dir):
+        try:
+            await asyncio.Event().wait()  # park forever; only cancellation frees it
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(app_module, "triage_alert", parked_triage)
+
+    async def scenario():
+        settings = wired["settings"]
+        await app_module.alertmanager_ingest(
+            AlertmanagerMessage.model_validate(FIRING_MESSAGE), settings
+        )
+        await asyncio.sleep(0)  # let the triage task start and park
+        first = next(iter(app_module._pending_triages.values()))
+
+        completion = clone_message(
+            FIRING_MESSAGE, status="resolved", endsAt="2026-10-15T09:45:18.955Z"
+        )
+        await app_module.alertmanager_ingest(
+            AlertmanagerMessage.model_validate(completion), settings
+        )
+        # refire before the old task's done callback drains: no await between
+        # resolve and refire, and the same startsAt, so the same map key
+        await app_module.alertmanager_ingest(
+            AlertmanagerMessage.model_validate(FIRING_MESSAGE), settings
+        )
+        second = next(iter(app_module._pending_triages.values()))
+        assert second is not first
+
+        await asyncio.sleep(0)  # let the cancellation land
+        await asyncio.sleep(
+            0
+        )  # let the old task's done callback drain the map
+        assert cancelled.is_set()  # the first task did finish, cancelled
+        # without the "only drop our own entry" guard, the first task's
+        # callback would have deleted the second task's entry here
+        assert len(app_module._pending_triages) == 1
+        assert next(iter(app_module._pending_triages.values())) is second
+
+        second.cancel()  # leave no parked task for loop shutdown
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
 
 
 def test_failed_triage_retries_on_resend(wired, monkeypatch) -> None:

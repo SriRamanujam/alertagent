@@ -6,7 +6,7 @@ from fastapi import FastAPI, Depends, HTTPException
 from typing import Annotated
 
 from .alertmanager import AlertmanagerAlert, AlertmanagerMessage
-from .cache import cache
+from .cache import alert_key, cache
 from .config import Settings, get_settings
 from .integrations import on_startup, Discord, on_shutdown, Model
 from .triage import triage_alert, build_alert_embed
@@ -20,8 +20,9 @@ logger = logging.getLogger(__name__)
 _triage_semaphore = asyncio.Semaphore(3)
 
 # The event loop only keeps weak references to tasks; hold in-flight triage tasks
+# (keyed by alert, so a resolved alert can cancel its own in-flight triage)
 # so a burst of GC (e.g. during LLM traffic) cannot destroy one mid-execution.
-_pending_triages: set[asyncio.Task] = set()
+_pending_triages: dict[str, asyncio.Task] = {}
 
 app = FastAPI(on_startup=[on_startup], on_shutdown=[on_shutdown])
 
@@ -59,6 +60,14 @@ def _log_triage_failure(task: asyncio.Task, alert: AlertmanagerAlert) -> None:
         alert.labels.get("alertname", "unknown alert"),
         exc_info=exc,
     )
+
+
+def _forget_triage(task: asyncio.Task, alert: AlertmanagerAlert) -> None:
+    key = alert_key(alert)
+    # a refired alert may already have replaced this task's entry: only drop our own
+    if _pending_triages.get(key) is task:
+        del _pending_triages[key]
+    _log_triage_failure(task, alert)
 
 
 @app.post("/", status_code=204)
@@ -102,11 +111,17 @@ async def alertmanager_ingest(
                 chan, alert, model, settings.response_timeout, settings.scratch_dir
             )
         )
-        _pending_triages.add(task)
-        task.add_done_callback(
-            lambda t, a=alert: (_pending_triages.discard(t), _log_triage_failure(t, a))
-        )
+        _pending_triages[alert_key(alert)] = task
+        task.add_done_callback(lambda t, a=alert: _forget_triage(t, a))
 
     for alert in resolved:
         cache.forget(alert)
+        # an in-flight triage for a self-resolved alert is pointless: stop it and
+        # let triage_alert's cancel handler note the resolution in its thread
+        task = _pending_triages.pop(alert_key(alert), None)
+        if task is not None:
+            # mark the task so triage_alert's cancel handler can tell a
+            # self-resolution apart from a shutdown cancel, which stays silent
+            task.alertagent_self_resolved = True
+            task.cancel()
         await chan.send(embed=build_alert_embed(alert))
