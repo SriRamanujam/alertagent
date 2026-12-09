@@ -16,7 +16,8 @@ on:
   # signal that one landed: the wait step below confirms the merge, then we
   # build main.
   workflow_run:
-    workflows: [ci.yml]
+    # Matches the workflow's `name:`, not its filename.
+    workflows: [CI]
     types: [completed]
 
 # Don't let two builds of the same ref race over the `latest` tag and buildx
