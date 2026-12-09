@@ -31,8 +31,10 @@ jobs:
         run: uv run --frozen pytest
 
   # Runs only after `test` is green, so the test suite gates the merge.
-  # Auto-merge (rather than merging here directly) keeps the merge attributable
-  # to GitHub, so the push-to-main Docker publish workflow still triggers.
+  # Auto-merge pushes to main are made by the GitHub Actions bot, and GitHub
+  # suppresses push events for bot pushes (loop prevention), so the Docker
+  # workflow reacts to this workflow completing instead -- see the
+  # workflow_run trigger in docker-image.yml.
   dependabot-auto-merge:
     needs: test
     # Key on the PR author, not the event actor: a human re-pushing or
@@ -49,7 +51,17 @@ jobs:
       pull-requests: write
     steps:
       - name: Enable auto-merge for Dependabot PR
-        run: gh pr merge --auto --squash "$PR_URL"
+        run: |
+          # Tolerate the PR already being merged (or auto-merge already
+          # enabled) so reruns and races stay green: the Docker workflow
+          # triggers on this workflow completing with success.
+          if [ -n "$(gh pr view "$PR_NUMBER" --json mergedAt,autoMergeRequest \
+                      -q 'select(.mergedAt != null or .autoMergeRequest.enabledAt != null) | "x"')" ]; then
+            echo "Already merged or auto-merge enabled; nothing to do."
+          else
+            gh pr merge --auto --squash "$PR_URL"
+          fi
         env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

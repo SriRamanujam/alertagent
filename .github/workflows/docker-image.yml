@@ -10,10 +10,21 @@ name: Build and publish Docker image
 on:
   push:
     branches: [main]
+  # Dependabot PRs are auto-merged by the GitHub Actions bot, and GitHub
+  # suppresses push events for bot pushes (loop prevention), so a main push
+  # never arrives for those merges. A green CI run on a dependabot PR is the
+  # signal that one landed: the wait step below confirms the merge, then we
+  # build main.
+  workflow_run:
+    workflows: [ci.yml]
+    types: [completed]
 
-# Don't let two builds of the same ref race over the `latest` tag and buildx cache.
+# Don't let two builds of the same ref race over the `latest` tag and buildx
+# cache. workflow_run runs key on the PR branch instead of main: two different
+# dependabot merges building back-to-back must not cancel each other, or one
+# merge's build would be dropped.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch || github.ref }}
   cancel-in-progress: true
 
 # Restrictive default (OWASP GitHub Actions guidance): no permissions at the
@@ -33,9 +44,51 @@ jobs:
       packages: write
       attestations: write
       id-token: write
+      # Read-only PR access for the wait step (workflow_run path only).
+      pull-requests: read
+    # Pushes to main always build. For workflow_run, only green CI on a
+    # dependabot PR of this repo builds: red runs and human PRs either never
+    # merge (no build wanted) or are already covered by their merge push.
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       startsWith(github.event.workflow_run.head_branch, 'dependabot/') &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     steps:
+      # CI completes the moment auto-merge is *enabled*, not merged; wait for
+      # the merge to land so we build the merged main.
+      - name: Wait for PR to merge
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          branch="${{ github.event.workflow_run.head_branch }}"
+          number=$(gh pr view "$branch" --json number -q .number)
+          for i in $(seq 1 24); do
+            merged=$(gh pr view "$number" --json mergedAt -q .mergedAt)
+            if [ -n "$merged" ]; then
+              echo "PR #$number merged ($merged); building main."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::PR #$number did not merge within 4 minutes"
+          exit 1
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # For workflow_run, github.sha is the PR head, which dependabot
+          # deletes after merging; build the merged default branch instead.
+          ref: ${{ github.event_name == 'workflow_run' && 'main' || github.sha }}
+
+      # The commit actually built, used for the sha tag below (github.sha
+      # would be the PR head on the workflow_run path).
+      - name: Resolve built sha
+        id: built
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -54,7 +107,7 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             type=raw,value=latest
-            type=sha
+            type=raw,value=${{ steps.built.outputs.sha }}
 
       - name: Build and push Docker image
         id: push
