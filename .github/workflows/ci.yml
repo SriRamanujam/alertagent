@@ -35,7 +35,9 @@ jobs:
   # to GitHub, so the push-to-main Docker publish workflow still triggers.
   dependabot-auto-merge:
     needs: test
-    if: github.actor == 'dependabot[bot]'
+    # Key on the PR author, not the event actor: a human re-pushing or
+    # re-opening a dependabot PR must not skip the auto-merge.
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
