@@ -40,7 +40,12 @@ jobs:
     if: github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # Enabling auto-merge via GraphQL also needs issues:write and
+    # contents:write on GITHUB_TOKEN, or it fails with "Resource not
+    # accessible by integration" (github.com/cli/cli/discussions/6379).
     permissions:
+      contents: write
+      issues: write
       pull-requests: write
     steps:
       - name: Enable auto-merge for Dependabot PR
