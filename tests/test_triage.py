@@ -4,6 +4,7 @@ from typing import Any, cast
 
 import discord
 import pytest
+from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.capabilities.abstract import leaf_capabilities
 from pydantic_ai.exceptions import (
     ContentFilterError,
@@ -70,14 +71,19 @@ def fake_model(messages, agent_info):
 
 def test_agent_run_with_function_model(tmp_path) -> None:
     agent = build_triage_agent(
-        FunctionModel(fake_model), timeout=300, scratch_dir=tmp_path
+        FunctionModel(fake_model),
+        timeout=300,
+        scratch_dir=tmp_path,
+        context_window_size=128000,
     )
     result = asyncio.run(agent.run(build_prompt(ALERT)))
     # the prompt built from the alert is exactly what the model receives
     assert REQUEST["user_prompt"] == build_prompt(ALERT)
-    # and the triage persona is wired into the request
-    # (pydantic-ai strips leading/trailing whitespace from instructions)
-    assert REQUEST["instructions"].strip() == TRIAGE_INSTRUCTIONS.strip()
+    # and the triage persona is wired into the request (pydantic-ai strips
+    # leading/trailing whitespace from instructions; 2.81 appends the code-mode
+    # toolset catalog after it, so compare the persona part only)
+    persona = REQUEST["instructions"].split("<pyai:context")[0]
+    assert persona.strip() == TRIAGE_INSTRUCTIONS.strip()
     assert result.output == ANALYSIS
 
 
@@ -93,7 +99,10 @@ def test_agent_wires_tool_output_limits(tmp_path) -> None:
     # sandbox (only run_code is callable), so one giant run_code result can
     # otherwise blow the context window; oversized returns must be spilled
     agent = build_triage_agent(
-        FunctionModel(fake_model), timeout=300, scratch_dir=tmp_path
+        FunctionModel(fake_model),
+        timeout=300,
+        scratch_dir=tmp_path,
+        context_window_size=128000,
     )
     limits = [
         cap
@@ -144,15 +153,21 @@ def test_recovery_retries_transient_and_unusable_output() -> None:
 def test_recovery_does_not_retry_loop_burned_or_misconfigured_runs() -> None:
     assert _recovery_for(UsageLimitExceeded("request limit"))[1] is False
     # tool-loop and token-limit deaths (2.56 message wording) fail identically on retry
-    assert _recovery_for(
-        UnexpectedModelBehavior("Tool 'run_code' exceeded max retries count of 3")
-    )[1] is False
-    assert _recovery_for(
-        UnexpectedModelBehavior(
-            "Model token limit (16384) exceeded before any response was generated. "
-            "Increase the `max_tokens` model setting."
-        )
-    )[1] is False
+    assert (
+        _recovery_for(
+            UnexpectedModelBehavior("Tool 'run_code' exceeded max retries count of 3")
+        )[1]
+        is False
+    )
+    assert (
+        _recovery_for(
+            UnexpectedModelBehavior(
+                "Model token limit (16384) exceeded before any response was generated. "
+                "Increase the `max_tokens` model setting."
+            )
+        )[1]
+        is False
+    )
     assert _recovery_for(IncompleteToolCall("incomplete args"))[1] is False
     assert _recovery_for(ContentFilterError("blocked"))[1] is False
     assert _recovery_for(RunCancelled("run cancelled"))[1] is False
@@ -186,9 +201,16 @@ def test_backoff_defaults_to_five_seconds() -> None:
 def test_backoff_honours_and_clamps_retry_after() -> None:
     assert _backoff(ModelHTTPError(429, "m", None, headers={"retry-after": "7"})) == 7.0
     # cap: a quota-reset header must not hold a triage semaphore slot for minutes
-    assert _backoff(ModelHTTPError(429, "m", None, headers={"retry-after": "3600"})) == 30.0
-    assert _backoff(ModelHTTPError(429, "m", None, headers={"retry-after": "-3"})) == 0.0
-    assert _backoff(ModelHTTPError(429, "m", None, headers={"retry-after": "soon"})) == 5.0
+    assert (
+        _backoff(ModelHTTPError(429, "m", None, headers={"retry-after": "3600"}))
+        == 30.0
+    )
+    assert (
+        _backoff(ModelHTTPError(429, "m", None, headers={"retry-after": "-3"})) == 0.0
+    )
+    assert (
+        _backoff(ModelHTTPError(429, "m", None, headers={"retry-after": "soon"})) == 5.0
+    )
 
 
 class _FakeThread:
@@ -223,7 +245,9 @@ class FakeThreadChannel(discord.TextChannel):
     def __init__(self) -> None:  # skip discord's init; only isinstance matters
         self.thread = _FakeThread()
 
-    async def send(self, content: Any = None, *, embed: Any = None, **kwargs: Any) -> _FakeMessage:
+    async def send(
+        self, content: Any = None, *, embed: Any = None, **kwargs: Any
+    ) -> _FakeMessage:
         return _FakeMessage(self.thread)
 
 
@@ -247,7 +271,9 @@ def test_triage_retries_transient_transport_failure(tmp_path, no_sleep) -> None:
 
     channel = FakeThreadChannel()
     asyncio.run(
-        triage_module.triage_alert(channel, ALERT, FunctionModel(flaky_model), 300, tmp_path)
+        triage_module.triage_alert(
+            channel, ALERT, FunctionModel(flaky_model), 300, tmp_path, 128000
+        )
     )
     assert attempts["n"] == 2  # one retry after the first failure
     assert channel.thread.sent == [ANALYSIS]  # no error post; the analysis lands
@@ -263,13 +289,17 @@ def test_triage_gives_up_after_one_retry(tmp_path, no_sleep) -> None:
     channel = FakeThreadChannel()
     with pytest.raises(ModelAPIError):
         asyncio.run(
-            triage_module.triage_alert(channel, ALERT, FunctionModel(dead_model), 300, tmp_path)
+            triage_module.triage_alert(
+                channel, ALERT, FunctionModel(dead_model), 300, tmp_path, 128000
+            )
         )
     assert attempts["n"] == 2  # exactly one retry, never more
     assert channel.thread.sent[0].startswith("Analysis failed:")
 
 
-def test_triage_cancel_mid_analysis_posts_self_resolved_note(tmp_path, monkeypatch) -> None:
+def test_triage_cancel_mid_analysis_posts_self_resolved_note(
+    tmp_path, monkeypatch
+) -> None:
     # when the alert resolves mid-analysis, the task is cancelled: the note
     # must land in the thread and the cancellation must still propagate
     started = asyncio.Event()
@@ -283,7 +313,7 @@ def test_triage_cancel_mid_analysis_posts_self_resolved_note(tmp_path, monkeypat
     monkeypatch.setattr(
         triage_module,
         "build_triage_agent",
-        lambda model, timeout, scratch_dir: ParkingAgent(),
+        lambda model, timeout, scratch_dir, context_window_size: ParkingAgent(),
     )
 
     channel = FakeThreadChannel()
@@ -291,7 +321,7 @@ def test_triage_cancel_mid_analysis_posts_self_resolved_note(tmp_path, monkeypat
     async def scenario():
         task = asyncio.create_task(
             triage_module.triage_alert(
-                channel, ALERT, FunctionModel(fake_model), 300, tmp_path
+                channel, ALERT, FunctionModel(fake_model), 300, tmp_path, 128000
             )
         )
         await started.wait()  # agent.run is parked inside the thread
@@ -318,7 +348,7 @@ def test_triage_unmarked_cancel_posts_no_note(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(
         triage_module,
         "build_triage_agent",
-        lambda model, timeout, scratch_dir: ParkingAgent(),
+        lambda model, timeout, scratch_dir, context_window_size: ParkingAgent(),
     )
 
     channel = FakeThreadChannel()
@@ -326,7 +356,7 @@ def test_triage_unmarked_cancel_posts_no_note(tmp_path, monkeypatch) -> None:
     async def scenario():
         task = asyncio.create_task(
             triage_module.triage_alert(
-                channel, ALERT, FunctionModel(fake_model), 300, tmp_path
+                channel, ALERT, FunctionModel(fake_model), 300, tmp_path, 128000
             )
         )
         await started.wait()
@@ -338,7 +368,9 @@ def test_triage_unmarked_cancel_posts_no_note(tmp_path, monkeypatch) -> None:
     assert channel.thread.sent == []
 
 
-def test_triage_cancel_before_thread_exists_posts_no_note(tmp_path, monkeypatch) -> None:
+def test_triage_cancel_before_thread_exists_posts_no_note(
+    tmp_path, monkeypatch
+) -> None:
     # cancellation while the initial alert is still posting means no thread
     # exists to note in; the channel's resolved embed covers operators
     started = asyncio.Event()
@@ -354,7 +386,7 @@ def test_triage_cancel_before_thread_exists_posts_no_note(tmp_path, monkeypatch)
     async def scenario():
         task = asyncio.create_task(
             triage_module.triage_alert(
-                channel, ALERT, FunctionModel(fake_model), 300, tmp_path
+                channel, ALERT, FunctionModel(fake_model), 300, tmp_path, 128000
             )
         )
         await started.wait()
@@ -376,7 +408,9 @@ def test_triage_does_not_retry_misconfiguration(tmp_path, no_sleep) -> None:
     channel = FakeThreadChannel()
     with pytest.raises(ModelHTTPError):
         asyncio.run(
-            triage_module.triage_alert(channel, ALERT, FunctionModel(bad_key_model), 300, tmp_path)
+            triage_module.triage_alert(
+                channel, ALERT, FunctionModel(bad_key_model), 300, tmp_path, 128000
+            )
         )
     assert attempts["n"] == 1  # a fresh run fails identically; don't waste it
     assert "401" in channel.thread.sent[0]

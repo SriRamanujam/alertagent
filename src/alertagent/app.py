@@ -32,9 +32,13 @@ def root() -> dict[str, str]:
     return {"message": "Hello from alertagent!"}
 
 
-async def _run_triage(chan, alert, model, timeout, scratch_dir) -> None:
+async def _run_triage(
+    chan, alert, model, timeout, scratch_dir, context_window_size
+) -> None:
     async with _triage_semaphore:
-        await triage_alert(chan, alert, model, timeout, scratch_dir)
+        await triage_alert(
+            chan, alert, model, timeout, scratch_dir, context_window_size
+        )
 
 
 def _wants_triage(alert: AlertmanagerAlert, settings: Settings) -> bool:
@@ -108,7 +112,12 @@ async def alertmanager_ingest(
             continue
         task = asyncio.create_task(
             _run_triage(
-                chan, alert, model, settings.response_timeout, settings.scratch_dir
+                chan,
+                alert,
+                model,
+                settings.response_timeout,
+                settings.scratch_dir,
+                settings.context_size,
             )
         )
         _pending_triages[alert_key(alert)] = task

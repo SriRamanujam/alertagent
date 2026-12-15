@@ -162,7 +162,9 @@ def fake_model(messages, agent_info):
 
 
 def test_agent_registers_kubernetes_tools(tmp_path) -> None:
-    agent = build_triage_agent(FunctionModel(fake_model), 30, scratch_dir=tmp_path)
+    agent = build_triage_agent(
+        FunctionModel(fake_model), 30, scratch_dir=tmp_path, context_window_size=128000
+    )
     asyncio.run(agent.run("firing alert"))
     # CodeMode(tools={"code_mode": True}) absorbs the kubernetes toolset into
     # the run_code sandbox, so the individual functions never appear as native
