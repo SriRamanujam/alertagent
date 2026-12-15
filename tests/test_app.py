@@ -46,7 +46,7 @@ def wired(monkeypatch) -> dict:
     channel = FakeTextChannel()
     triaged: list = []
 
-    async def fake_triage(channel, alert, model, timeout, scratch_dir):
+    async def fake_triage(channel, alert, model, timeout, scratch_dir, context_window_size):
         triaged.append(alert)
 
     class FakeBot:
@@ -138,7 +138,7 @@ def test_resolved_while_in_flight_cancels_triage(wired, monkeypatch) -> None:
     cancelled = asyncio.Event()
     marked = asyncio.Event()
 
-    async def parked_triage(channel, alert, model, timeout, scratch_dir):
+    async def parked_triage(channel, alert, model, timeout, scratch_dir, context_window_size):
         try:
             await asyncio.Event().wait()  # park forever; only cancellation frees it
         except asyncio.CancelledError:
@@ -203,7 +203,7 @@ def test_triage_concurrency_is_capped(wired, monkeypatch) -> None:
     running = {"n": 0, "peak": 0}
     release = asyncio.Event()
 
-    async def slow_triage(channel, alert, model, timeout, scratch_dir):
+    async def slow_triage(channel, alert, model, timeout, scratch_dir, context_window_size):
         running["n"] += 1
         running["peak"] = max(running["peak"], running["n"])
         await release.wait()
@@ -241,7 +241,7 @@ def test_in_flight_triage_task_survives_gc(wired, monkeypatch) -> None:
     # The module-level map must hold the task until its done callback fires.
     release = asyncio.Event()
 
-    async def parked_triage(channel, alert, model, timeout, scratch_dir):
+    async def parked_triage(channel, alert, model, timeout, scratch_dir, context_window_size):
         await release.wait()
         wired["triaged"].append(alert)
 
@@ -274,7 +274,7 @@ def test_refire_before_old_cancel_callback_keeps_new_entry(wired, monkeypatch) -
     # later resolve can no longer cancel it
     cancelled = asyncio.Event()
 
-    async def parked_triage(channel, alert, model, timeout, scratch_dir):
+    async def parked_triage(channel, alert, model, timeout, scratch_dir, context_window_size):
         try:
             await asyncio.Event().wait()  # park forever; only cancellation frees it
         except asyncio.CancelledError:
@@ -326,7 +326,7 @@ def test_failed_triage_retries_on_resend(wired, monkeypatch) -> None:
     # a transient triage failure must not mute the alert for its whole firing life
     calls = {"n": 0}
 
-    async def failing_triage(channel, alert, model, timeout, scratch_dir):
+    async def failing_triage(channel, alert, model, timeout, scratch_dir, context_window_size):
         calls["n"] += 1
         if calls["n"] == 1:
             raise RuntimeError("LLM endpoint down")

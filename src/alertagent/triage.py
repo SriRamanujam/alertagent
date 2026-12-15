@@ -52,6 +52,7 @@ from pydantic_ai.exceptions import (
     RunCancelled,
     UserError,
 )
+from pydantic_ai.capabilities import CompactionThreshold
 from asyncio import CancelledError, current_task, sleep
 import discord
 import humanize
@@ -131,7 +132,9 @@ def build_prompt(alert: AlertmanagerAlert) -> str:
     return "JSON payload of alert message: \n" + alert.model_dump_json()
 
 
-def build_triage_agent(model: Model, timeout: int, scratch_dir: Path) -> Agent:
+def build_triage_agent(
+    model: Model, timeout: int, scratch_dir: Path, context_window_size: int
+) -> Agent:
     """Get a new agent instance"""
     return Agent(
         model=model,
@@ -143,6 +146,7 @@ def build_triage_agent(model: Model, timeout: int, scratch_dir: Path) -> Agent:
         # or the exact same as the server-side timeout.
         model_settings=ModelSettings(timeout=timeout),
         capabilities=[
+            CompactionThreshold(fraction=0.95, context_window=context_window_size),
             CodeMode(tools={"code_mode": True}),
             # A single oversized tool return (pod logs, a big listing, code_mode
             # stdout) survives every compaction tier, since ClearToolResults keeps
@@ -163,8 +167,8 @@ def build_triage_agent(model: Model, timeout: int, scratch_dir: Path) -> Agent:
             ),
             TieredCompaction(
                 tiers=[
-                    ClearToolResults(keep_pairs=3, max_fraction=0.95),
-                    SummarizingCompaction(max_fraction=0.95, keep_messages=5),
+                    ClearToolResults(keep_pairs=3),
+                    SummarizingCompaction(keep_messages=5),
                 ],
                 target_fraction=0.45,
             ),
@@ -260,6 +264,7 @@ async def triage_alert(
     model: Model,
     timeout: int,
     scratch_dir: Path,
+    context_window_size: int,
 ) -> None:
     """
     Most of the heavy lifting of the Discord loop happens here
@@ -271,7 +276,7 @@ async def triage_alert(
         msg = await channel.send(embed=build_alert_embed(alert))
         thread = await msg.create_thread(name="Bot analysis", reason="Automated triage")
         async with thread.typing():
-            agent = build_triage_agent(model, timeout, scratch_dir)
+            agent = build_triage_agent(model, timeout, scratch_dir, context_window_size)
             usage_limits = UsageLimits(request_limit=200)
             prompt = build_prompt(alert)
 
