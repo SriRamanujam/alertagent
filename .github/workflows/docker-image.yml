@@ -10,6 +10,12 @@ name: Build and publish Docker image
 on:
   push:
     branches: [main]
+  # Weekly rebuild of main so the published image keeps tracking upstream
+  # changes (base image, dependencies) even when no PR merges. Scheduled
+  # runs only ever execute on the default branch, and github.sha is then the
+  # last commit on main.
+  schedule:
+    - cron: '0 18 * * 5' # Friday 18:00 UTC
   # Dependabot PRs are auto-merged by the GitHub Actions bot, and GitHub
   # suppresses push events for bot pushes (loop prevention), so a main push
   # never arrives for those merges. A green CI run on a dependabot PR is the
@@ -47,11 +53,13 @@ jobs:
       id-token: write
       # Read-only PR access for the wait step (workflow_run path only).
       pull-requests: read
-    # Pushes to main always build. For workflow_run, only green CI on a
-    # dependabot PR of this repo builds: red runs and human PRs either never
-    # merge (no build wanted) or are already covered by their merge push.
+    # Pushes to main and the weekly schedule always build. For workflow_run,
+    # only green CI on a dependabot PR of this repo builds: red runs and human
+    # PRs either never merge (no build wanted) or are already covered by their
+    # merge push.
     if: >-
       github.event_name == 'push' ||
+      github.event_name == 'schedule' ||
       (github.event_name == 'workflow_run' &&
        github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.conclusion == 'success' &&
